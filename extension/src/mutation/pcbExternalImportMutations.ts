@@ -1,6 +1,7 @@
 import { apiError, isRecord, numeric, optionalCall, toArray } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
+import { parseApiCallSequence, runApiCallSequence } from "./apiCallSequence.js";
 import type { EasyEdaApi } from "../types.js";
 
 export type ExternalImportFormat = "specctra_ses" | "easyeda_router_json" | "easyeda_layout_json" | "dxf";
@@ -655,6 +656,42 @@ export async function preparePcbExternalImportMutation(
     assertDocumentTargetMatch(params.target, currentTarget);
   }
 
+  // {"apiCalls":[...]} sent as layout JSON is a list of EasyEDA API calls, not a layout.
+  const apiCalls = params.format === "easyeda_layout_json" ? parseApiCallSequence(params.content ?? "") : undefined;
+  if (apiCalls) {
+    const calls = apiCalls.map((step) => (step.on ? step.on + "." + step.call : step.call));
+    const preview = {
+      format: "api_calls",
+      calls,
+      impact: `Runs ${calls.length} EasyEDA API call(s): ${calls.join(", ")}.`,
+      scope: "EasyEDA Pro API",
+      changedKeys: ["apiCalls"]
+    };
+    if (params.dryRunOnly) {
+      return { dryRun: true, valid: true, preview, target: currentTarget };
+    }
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "import_external",
+      target: currentTarget,
+      operation: { action: "import_external", apiCalls },
+      before: { calls },
+      requestedAfter: { calls },
+      changedKeys: preview.changedKeys,
+      scope: preview.scope,
+      impact: preview.impact,
+      ttlMs: 5 * 60_000
+    });
+    return {
+      mutationId: record.mutationId,
+      confirmation: record.confirmation,
+      action: "import_external",
+      target: record.target,
+      preview: { ...preview, ...record.preview },
+      expiresAt: record.expiresAt
+    };
+  }
+
   if (currentTarget.documentType && currentTarget.documentType !== "pcb" && currentTarget.documentType !== "unknown") {
     throw apiError("wrong_document", "External import requires an active PCB document.");
   }
@@ -767,6 +804,11 @@ export async function executePcbExternalImportMutation(
   expectedBefore?: unknown
 ): Promise<{ executed: true; readback: Record<string, unknown> }> {
   const eda = api();
+  const apiCalls = op.apiCalls ?? op.operation?.apiCalls;
+  if (Array.isArray(apiCalls)) {
+    const results = await runApiCallSequence(eda, apiCalls);
+    return { executed: true, readback: { action: "api_calls", ok: results.every((r) => r.ok), results } };
+  }
   const parsedData = (op.parsedData ?? op.operation?.parsedData) as ParsedExternalData;
 
   if (!parsedData) {
