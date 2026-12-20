@@ -263,7 +263,8 @@ export async function executePcbRoutingMutation(
     }
 
     const routeFn = eda.pcb_Document.autoRouting ?? eda.pcb_Document.autoRoute;
-    await routeFn({
+    // Call as a method: the native implementation reads state from `this`.
+    await routeFn.call(eda.pcb_Document, {
       nets: op.nets,
       ignoreNets: op.ignoreNets,
       keepExisting: op.keepExistingRoutes
@@ -293,7 +294,7 @@ export async function executePcbRoutingMutation(
       );
     }
 
-    await unrouteFn({ nets: op.nets });
+    await unrouteFn.call(eda.pcb_Document, { nets: op.nets });
 
     const readback = await fetchRoutingSummary(api);
     return {
@@ -396,7 +397,7 @@ export async function executePcbLayoutMutation(
     );
   }
 
-  await layoutFn({ components: op.components });
+  await layoutFn.call(eda.pcb_Document, { components: op.components });
 
   const readback = await fetchLayoutSummary(api);
   return {

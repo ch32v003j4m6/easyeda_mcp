@@ -169,7 +169,7 @@ export function createActionHandlers(
         ensureApi("pcb_Document", "autoRouting", eda);
       }
       const routeFn = eda.pcb_Document.autoRouting ?? eda.pcb_Document.autoRoute;
-      await routeFn(params.params ?? {});
+      await routeFn.call(eda.pcb_Document, params.params ?? {});
       const routingStatus = await fetchRoutingSummary(api);
       return {
         action: "autoroute",
@@ -197,7 +197,7 @@ export function createActionHandlers(
       if (!layoutFn) {
         ensureApi("pcb_Document", "autoLayout", eda);
       }
-      await layoutFn(params.params ?? {});
+      await layoutFn.call(eda.pcb_Document, params.params ?? {});
       const layoutStatus = await fetchLayoutSummary(api);
       return {
         action: "autolayout",
@@ -213,7 +213,7 @@ export function createActionHandlers(
       if (!unrouteFn) {
         ensureApi("pcb_Document", "unRoute", eda);
       }
-      await unrouteFn(params.params ?? {});
+      await unrouteFn.call(eda.pcb_Document, params.params ?? {});
       const routingStatus = await fetchRoutingSummary(api);
       return {
         action: "unroute",
