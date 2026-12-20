@@ -110,7 +110,7 @@ Captures the visible canvas rendering viewport image in EasyEDA Pro (via `eda.dm
 
 **Parameters:**
 - **`target`** (`object`, _optional_): Expected document target to guard against capturing wrong canvas.
-- **`tabId`** (`string`, _optional_): Target tab ID if capturing a specific open tab.
+- **`tabId`** (`string`, _optional_): Target tab ID if capturing a specific open tab. On a PCB tab, a `#top` or `#bottom` suffix (`"<tabId>#top"`, or just `"#bottom"` for the active tab) shows only that copper layer plus the board outline and multi-layer pads for the capture, then makes all layers visible again. The response reports it as `layerView`.
 - **`format`** (`"data_url" | "base64"`, _optional_, default: `"data_url"`): Image encoding format.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
 
@@ -118,6 +118,7 @@ Captures the visible canvas rendering viewport image in EasyEDA Pro (via `eda.dm
 1. Captures only the currently rendered area of the active canvas viewport, not off-screen elements or entire multi-page projects.
 2. Resolution and scale correspond directly to the current zoom level in the editor.
 3. Requires the editor canvas engine to have completed paint execution.
+4. The capture is downscaled to at most 1800 px on its longer side and re-encoded as JPEG (`mimeType: "image/jpeg"`, sizes in `imageSize`) so that a poured board fits in one MCP message. When the extension sandbox has no canvas support, the original PNG is returned.
 :::
 
 ---
@@ -782,7 +783,7 @@ Returns `mutationId`, exact confirmation token `CONFIRM pcb:<track|via>:<create|
 - **`y`** (`number`, _optional_): Center Y coordinate in `mil` (for via creation).
 - **`diameter`** (`number`, _optional_, default: `24`): Outer diameter in `mil` (`24 mil ≈ 0.61 mm`; must be greater than `holeDiameter`).
 - **`holeDiameter`** (`number`, _optional_, default: `12`): Drill hole diameter in `mil` (`12 mil ≈ 0.305 mm`).
-- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing track or via.
+- **`properties`** (`object`, _optional_): Dictionary of properties to modify on existing track or via. For `entity: "track"`, `action: "modify"`, the extra key `padNets` (`Array<{ padId?: string, componentId?: string, padNumber?: string, net: string }>`) sets the net of pads, component pads included, in the same mutation; it is not passed to the track, and the per-pad outcome is returned as `padNets` in the readback. Use it to rename a net on a routed board, where tracks and vias can be renamed but pads otherwise keep the old name.
 - **`target`** (`object`, _optional_): Expected document target specification to assert against active canvas.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
 
@@ -1046,6 +1047,19 @@ Validates and stages external layout or routing geometries into a safe 2-phase m
 - **`dryRunOnly`** (`boolean`, _optional_, default: `false`): When `true`, validates syntax and returns parsed geometry preview without staging a mutation.
 - **`target`** (`object`, _optional_): Expected document target specification.
 - **`timeoutMs`** (`number`, _optional_, default: `30000`): RPC timeout in ms.
+
+::: warning API call sequences
+With `format: "easyeda_layout_json"`, content of the form `{"apiCalls":[...]}` is not a layout: it is a list of up to 40 EasyEDA Pro API calls that the extension runs in order after the same `CONFIRM pcb:import_external <mutationId>` round trip. The preview lists every call by name. It covers API surface that no dedicated tool reaches yet (for example uploading a 3D model with `lib_3DModel.create` and binding it with `pcb_PrimitiveComponent.modify`), and it can call any method of the `eda` object, so review the preview before confirming.
+
+Each step is `{ call, on?, args?, as?, optional?, describe?, getters?, readText?, sleepMs?, maxChars? }`:
+
+- `call`: `"<class>.<method>"` resolved on `eda`, or with `on` a method or property of an earlier result.
+- `args`: JSON arguments. `{"$ref":"name.path"}` inserts an earlier result saved with `as`; `{"$file":"...","name":"x.step","type":"...","encoding":"base64"}` and `{"$blob":"..."}` build a `File` or `Blob`.
+- `optional`: continue after a failure (the sequence otherwise stops at the first failed step).
+- `describe` / `getters` / `readText`: report method names, `getState_*` values, or Blob text instead of the raw result.
+
+The readback is `{ action: "api_calls", ok, results: [{ call, ok, result | error, ms }] }`.
+:::
 
 ---
 
