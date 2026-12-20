@@ -483,9 +483,9 @@ describe("pcbCopperKeepoutMutations", () => {
       expect(rectZone?.vertexCount).toBe(4);
       expect(rectZone?.bounds).toEqual({
         minX: 2000,
-        minY: 2000,
+        minY: 1700,
         maxX: 2500,
-        maxY: 2300,
+        maxY: 2000,
         width: 500,
         height: 300
       });
@@ -567,7 +567,8 @@ describe("pcbCopperKeepoutMutations", () => {
       });
       expect(pourRes.executed).toBe(true);
       expect(pourRes.readback.primitiveId).toBe("pour-real-1");
-      expect(createPolygonSpy).toHaveBeenCalledWith([0, 0, "L", 100, 0, 100, 100, 0, 100]);
+      // The contour is closed automatically: EasyEDA rejects open pour/region polygons.
+      expect(createPolygonSpy).toHaveBeenCalledWith([0, 0, "L", 100, 0, 100, 100, 0, 100, 0, 0]);
       expect(rebuildSpy).toHaveBeenCalledTimes(1);
 
       const keepoutRes = await executePcbCopperKeepoutMutation(() => proApi, {

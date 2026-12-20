@@ -176,8 +176,10 @@ function parsePoints(rawPoints: unknown): Array<{ x: number; y: number }> {
       const corners = [
         { x: 0, y: 0 },
         { x: rw, y: 0 },
-        { x: rw, y: rh },
-        { x: 0, y: rh }
+        // The canvas Y axis points up and the descriptor origin is the top-left corner,
+        // so the rectangle extends towards negative Y.
+        { x: rw, y: -rh },
+        { x: 0, y: -rh }
       ];
       if (rotDeg === 0) {
         return corners.map((c) => ({ x: rx + c.x, y: ry + c.y }));
@@ -338,16 +340,23 @@ function buildComplexPolygonFromPoints(eda: EasyEdaApi, points: Array<{ x: numbe
   for (let i = 1; i < points.length; i++) {
     polyArgs.push(points[i].x, points[i].y);
   }
+  // EasyEDA rejects open contours for pours and regions (create returns undefined),
+  // so close the polygon when the caller did not repeat the first vertex.
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (first.x !== last.x || first.y !== last.y) {
+    polyArgs.push(first.x, first.y);
+  }
   return eda.pcb_MathPolygon.createPolygon(polyArgs);
 }
 
 function mapKeepoutTypeToRuleTypes(keepoutType?: string): number[] {
+  // EPCB_PrimitiveRegionRuleType: NO_COMPONENTS = 2, NO_WIRES = 5, NO_FILLS = 6, NO_POURS = 7.
   const t = String(keepoutType ?? "all").toLowerCase();
   if (t.includes("comp")) return [2];
-  if (t.includes("track") || t.includes("rout") || t.includes("wire")) return [5];
-  if (t.includes("via")) return [3];
-  if (t.includes("pour") || t.includes("copper")) return [4];
-  return [1, 2, 3, 4, 5];
+  if (t.includes("track") || t.includes("rout") || t.includes("wire") || t.includes("via")) return [5];
+  if (t.includes("pour") || t.includes("copper")) return [6, 7];
+  return [2, 5, 6, 7];
 }
 
 export function normalizeKeepout(raw: unknown, includeRaw = false): NormalizedKeepout | null {
@@ -363,6 +372,8 @@ export function normalizeKeepout(raw: unknown, includeRaw = false): NormalizedKe
     if (rawRuleType.length >= 4) inferredRuleKeepout = "all";
     else if (rawRuleType.includes(2) && !rawRuleType.includes(5)) inferredRuleKeepout = "components";
     else if (rawRuleType.includes(5) && !rawRuleType.includes(2)) inferredRuleKeepout = "tracks";
+    else if (rawRuleType.includes(7) && !rawRuleType.includes(2) && !rawRuleType.includes(5))
+      inferredRuleKeepout = "pour";
     else inferredRuleKeepout = "all";
   }
   const keepoutType =
