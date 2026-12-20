@@ -419,6 +419,131 @@ describe("PCB Board Outline Mutations & Inspection", () => {
       });
     });
 
+    it("draws set_polygon as one closed Polyline on layer 11 and only then removes the old outline", async () => {
+      const order: string[] = [];
+      let polylines: any[] = [
+        {
+          getState_PrimitiveId: () => "old-outline",
+          getState_Layer: () => 11,
+          getState_LineWidth: () => 10,
+          getState_Polygon: () => ({ getSource: () => ["R", 0, 0, 500, 300, 0, 0] })
+        }
+      ];
+      const createPolygon = vi.fn((source: Array<number | string>) => ({ getSource: () => source }));
+      const createPolyline = vi.fn(async (_net: string, layer: number, polygon: any, lineWidth: number) => {
+        order.push("create");
+        const created = {
+          getState_PrimitiveId: () => "new-outline",
+          getState_Layer: () => layer,
+          getState_LineWidth: () => lineWidth,
+          getState_Polygon: () => polygon
+        };
+        polylines.push(created);
+        return created;
+      });
+      const deletePolyline = vi.fn(async (ids: string[]) => {
+        order.push("delete");
+        polylines = polylines.filter((p) => !ids.includes(p.getState_PrimitiveId()));
+      });
+      const lineCreate = vi.fn();
+
+      const api = () => ({
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: vi.fn(async () => ({ uuid: "pcb-doc-1", documentType: 3 }))
+        },
+        pcb_Layer: { getAllLayers: vi.fn(async () => [{ id: 11, name: "BoardOutline" }]) },
+        pcb_MathPolygon: { createPolygon },
+        pcb_PrimitiveLine: { getAll: vi.fn(async () => []), create: lineCreate },
+        pcb_PrimitivePolyline: {
+          getAll: vi.fn(async () => polylines),
+          create: createPolyline,
+          delete: deletePolyline
+        }
+      });
+
+      const result = await executeBoardOutlineMutation(api, {
+        action: "set_polygon",
+        points: [
+          { x: 0, y: 0 },
+          { x: 1000, y: 0 },
+          { x: 1000, y: -800 },
+          { x: 0, y: -800 }
+        ],
+        lineWidth: 0.2,
+        clearExisting: true
+      });
+
+      expect(result.executed).toBe(true);
+      expect(lineCreate).not.toHaveBeenCalled();
+      expect(createPolygon).toHaveBeenCalledWith([0, 0, "L", 1000, 0, 1000, -800, 0, -800, 0, 0]);
+      // The legacy sub-mil default width is replaced by a usable 10 mil outline.
+      expect(createPolyline).toHaveBeenCalledWith("", 11, expect.anything(), 10, false);
+      expect(order).toEqual(["create", "delete"]);
+      expect(deletePolyline).toHaveBeenCalledWith(["old-outline"]);
+      expect(polylines.map((p) => p.getState_PrimitiveId())).toEqual(["new-outline"]);
+      expect(result.readback).toMatchObject({ segmentCount: 4, isClosed: true, verified: true });
+    });
+
+    it("keeps the existing outline when EasyEDA rejects the new polyline", async () => {
+      const polylines: any[] = [
+        {
+          getState_PrimitiveId: () => "old-outline",
+          getState_Layer: () => 11,
+          getState_LineWidth: () => 10,
+          getState_Polygon: () => ({ getSource: () => ["R", 0, 0, 500, 300, 0, 0] })
+        }
+      ];
+      const deletePolyline = vi.fn();
+      const api = () => ({
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: vi.fn(async () => ({ uuid: "pcb-doc-1", documentType: 3 }))
+        },
+        pcb_Layer: { getAllLayers: vi.fn(async () => [{ id: 11, name: "BoardOutline" }]) },
+        pcb_MathPolygon: { createPolygon: vi.fn((source: unknown) => ({ getSource: () => source })) },
+        pcb_PrimitiveLine: { getAll: vi.fn(async () => []) },
+        pcb_PrimitivePolyline: {
+          getAll: vi.fn(async () => polylines),
+          create: vi.fn(async () => undefined),
+          delete: deletePolyline
+        }
+      });
+
+      await expect(
+        executeBoardOutlineMutation(api, {
+          action: "set_rectangle",
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 80,
+          clearExisting: true
+        })
+      ).rejects.toMatchObject({ code: "create_failed" });
+      expect(deletePolyline).not.toHaveBeenCalled();
+      expect(polylines).toHaveLength(1);
+    });
+
+    it("reads ['R', x, y, w, h] outlines with the height extending towards negative Y", async () => {
+      const api = () => ({
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: vi.fn(async () => ({ uuid: "pcb-doc-1", documentType: 3 }))
+        },
+        pcb_Layer: { getAllLayers: vi.fn(async () => [{ id: 11, name: "BoardOutline" }]) },
+        pcb_PrimitiveLine: { getAll: vi.fn(async () => []) },
+        pcb_PrimitivePolyline: {
+          getAll: vi.fn(async () => [
+            {
+              getState_PrimitiveId: () => "rect-outline",
+              getState_Layer: () => 11,
+              getState_Polygon: () => ({ getSource: () => ["R", 4460, -3265, 5500, 2635, 0, 0] })
+            }
+          ])
+        }
+      });
+
+      const summary = await getBoardOutlineSummary(api);
+      expect(summary.bounds).toMatchObject({ minX: 4460, maxX: 9960, minY: -5900, maxY: -3265 });
+    });
+
     it("clears board outline and verifies via confirmed_action integration", async () => {
       let linesState = [
         { primitiveId: "l1", layer: 10, startX: 0, startY: 0, endX: 50, endY: 0 },

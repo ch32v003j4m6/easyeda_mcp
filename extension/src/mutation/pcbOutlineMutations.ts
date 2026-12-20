@@ -97,8 +97,8 @@ function extractOutlinePolylinePoints(rawPolygon: unknown): Array<{ x: number; y
       return [
         { x: rx, y: ry },
         { x: rx + rw, y: ry },
-        { x: rx + rw, y: ry + rh },
-        { x: rx, y: ry + rh },
+        { x: rx + rw, y: ry - rh },
+        { x: rx, y: ry - rh },
         { x: rx, y: ry }
       ];
     }
@@ -784,13 +784,9 @@ export async function executeBoardOutlineMutation(
   }
 
   if (op.action === "set_rectangle" || op.action === "set_polygon") {
-    // 1. Clear existing segments if requested
-    if (op.clearExisting) {
-      const existing = await getBoardOutlineSummary(api);
-      if (existing.segments.length > 0) {
-        await deleteOutlineSegments(eda, existing.segments);
-      }
-    }
+    // 1. Snapshot the existing outline. It is deleted only after the new one
+    //    has been created, so a rejected create never leaves the board without an outline.
+    const existingSegments = op.clearExisting ? (await getBoardOutlineSummary(api)).segments : [];
 
     // 2. Build vertices
     let points: { x: number; y: number }[];
@@ -803,21 +799,62 @@ export async function executeBoardOutlineMutation(
         { x, y: y + height }
       ];
     } else {
-      points = op.points;
-    }
-
-    // 3. Create lines connecting consecutive vertices
-    if (!eda.pcb_PrimitiveLine?.create) {
-      throw apiError("unsupported_api", "EasyEDA Pro API method pcb_PrimitiveLine.create is unavailable.");
+      points = [...op.points];
+      // Drop an explicit closing vertex; the outline is closed below.
+      if (points.length > 3) {
+        const first = points[0];
+        const last = points[points.length - 1];
+        if (first.x === last.x && first.y === last.y) points.pop();
+      }
     }
 
     const layerId = op.layerId ?? outlineLayer.id;
-    const lineWidth = op.lineWidth ?? 0.2;
+    // Canvas coordinates are mil. Widths below 1 come from the legacy "0.2 mm" default
+    // and are not a usable outline width, so fall back to the EasyEDA default of 10 mil.
+    const lineWidth = typeof op.lineWidth === "number" && op.lineWidth >= 1 ? op.lineWidth : 10;
 
-    for (let i = 0; i < points.length; i++) {
-      const p1 = points[i];
-      const p2 = points[(i + 1) % points.length];
-      await eda.pcb_PrimitiveLine.create("", layerId, p1.x, p1.y, p2.x, p2.y, lineWidth, false);
+    const polylineApi = (eda as any).pcb_PrimitivePolyline;
+    const mathPolygon = (eda as any).pcb_MathPolygon;
+    let createdPolylineId: string | undefined;
+
+    if (polylineApi?.create && mathPolygon?.createPolygon) {
+      // 3a. EasyEDA Pro only accepts Polyline primitives on the board outline layer
+      //     (pcb_PrimitiveLine.create returns undefined there).
+      const source: Array<number | string> = [points[0].x, points[0].y, "L"];
+      for (let i = 1; i < points.length; i++) {
+        source.push(points[i].x, points[i].y);
+      }
+      source.push(points[0].x, points[0].y);
+      const polygon = mathPolygon.createPolygon(source);
+      if (!polygon) {
+        throw apiError("invalid_parameters", "EasyEDA could not build a polygon from the outline vertices.");
+      }
+      const created = await polylineApi.create("", layerId, polygon, lineWidth, false);
+      const createdId = getProp(created, "getState_PrimitiveId", ["primitiveId", "id", "uuid"]);
+      if (!createdId) {
+        throw apiError(
+          "create_failed",
+          "EasyEDA rejected the board outline polyline. The existing outline was left untouched."
+        );
+      }
+      createdPolylineId = String(createdId);
+      const stale = existingSegments.filter((s) => s.primitiveId !== createdPolylineId);
+      if (stale.length > 0) {
+        await deleteOutlineSegments(eda, stale);
+      }
+    } else {
+      // 3b. Legacy fallback: individual line segments
+      if (!eda.pcb_PrimitiveLine?.create) {
+        throw apiError("unsupported_api", "EasyEDA Pro API method pcb_PrimitiveLine.create is unavailable.");
+      }
+      if (existingSegments.length > 0) {
+        await deleteOutlineSegments(eda, existingSegments);
+      }
+      for (let i = 0; i < points.length; i++) {
+        const p1 = points[i];
+        const p2 = points[(i + 1) % points.length];
+        await eda.pcb_PrimitiveLine.create("", layerId, p1.x, p1.y, p2.x, p2.y, lineWidth, false);
+      }
     }
 
     // 4. Zoom to board outline if supported
@@ -827,7 +864,14 @@ export async function executeBoardOutlineMutation(
 
     // 5. Readback verification
     const readback = await getBoardOutlineSummary(api);
-    if (readback.segmentCount !== points.length) {
+    if (createdPolylineId) {
+      if (!readback.segments.some((s) => s.primitiveId === createdPolylineId)) {
+        throw apiError(
+          "readback_verification_failed",
+          `Created board outline polyline "${createdPolylineId}" was not found on readback.`
+        );
+      }
+    } else if (readback.segmentCount !== points.length) {
       throw apiError(
         "readback_verification_failed",
         `Board outline segment count mismatch. Expected ${points.length}, found ${readback.segmentCount}.`
