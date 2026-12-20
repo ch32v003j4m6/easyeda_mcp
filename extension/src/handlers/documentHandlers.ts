@@ -76,6 +76,58 @@ export function extractProjectDocuments(projectData: unknown): Record<string, un
   return docs;
 }
 
+/**
+ * Shrinks a canvas capture to at most maxEdge pixels on its longer side and re-encodes it as JPEG.
+ * Falls back to the original capture when the sandbox has no canvas support.
+ */
+export async function downscaleCapture(
+  capture: unknown,
+  maxEdge: number,
+  quality: number
+): Promise<{
+  blob: unknown;
+  mimeType: string;
+  size?: { width: number; height: number; originalWidth: number; originalHeight: number };
+}> {
+  const fallbackMime = (capture as any)?.type || "image/png";
+  try {
+    const g = globalThis as any;
+    if (!capture || typeof (capture as any).arrayBuffer !== "function" || typeof g.createImageBitmap !== "function") {
+      return { blob: capture, mimeType: fallbackMime };
+    }
+    const bitmap = await g.createImageBitmap(capture);
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const size = { width, height, originalWidth: bitmap.width, originalHeight: bitmap.height };
+    if (typeof g.OffscreenCanvas === "function") {
+      const canvas = new g.OffscreenCanvas(width, height);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+      return { blob, mimeType: "image/jpeg", size };
+    }
+    if (g.document?.createElement) {
+      const canvas = g.document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const blob: unknown = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+      if (blob) {
+        return { blob, mimeType: "image/jpeg", size };
+      }
+    }
+  } catch {
+    // fall through to the untouched capture
+  }
+  return { blob: capture, mimeType: fallbackMime };
+}
+
 export async function convertBlobToDataUrl(blob: unknown): Promise<{ dataUrl: string; base64: string }> {
   if (typeof blob === "string") {
     if (blob.startsWith("data:")) {
@@ -343,21 +395,49 @@ export function createDocumentHandlers(api: () => EasyEdaApi): Record<string, Rp
       );
     }
 
-    const targetTabId = params.tabId ?? currentTarget.tabId;
-    const rawImageBlob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(targetTabId);
+    // The tool schema has no layer parameter, so a copper-layer filter rides on the tab id:
+    // "<tabId>#top" / "<tabId>#bottom" (or just "#top") shows only that copper layer for the capture.
+    const tabIdParam = typeof params.tabId === "string" ? params.tabId : "";
+    const layerMatch = /#(top|bottom)$/i.exec(tabIdParam);
+    const requestedTabId = layerMatch ? tabIdParam.slice(0, layerMatch.index) : tabIdParam;
+    const targetTabId = requestedTabId || currentTarget.tabId;
+    const layerView = layerMatch ? layerMatch[1].toLowerCase() : undefined;
+
+    let layerFilterApplied = false;
+    if (layerView && eda.pcb_Layer?.setLayerVisible) {
+      // Copper layer + board outline (11) + multi-layer pads/vias (12).
+      const copperLayerId = layerView === "top" ? 1 : 2;
+      await optionalCall(() => eda.pcb_Layer.setLayerVisible([copperLayerId, 11, 12], true));
+      layerFilterApplied = true;
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    }
+
+    let rawImageBlob: unknown;
+    try {
+      rawImageBlob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(targetTabId);
+    } finally {
+      if (layerFilterApplied) {
+        await optionalCall(() => eda.pcb_Layer.setLayerVisible());
+      }
+    }
 
     if (!rawImageBlob) {
       throw apiError("capture_empty", "getCurrentRenderedAreaImage returned no image data.");
     }
 
-    const { dataUrl, base64 } = await convertBlobToDataUrl(rawImageBlob);
+    // A full-size PNG of a poured board is several MB and the server repeats it in its reply,
+    // which overflows the MCP stdio message limit. Send a downscaled JPEG instead.
+    const compact = await downscaleCapture(rawImageBlob, 1800, 0.85);
+    const { dataUrl, base64 } = await convertBlobToDataUrl(compact.blob);
 
     return {
       target: currentTarget,
       tabId: targetTabId,
-      mimeType: "image/png",
+      mimeType: compact.mimeType,
       base64,
       dataUrl,
+      layerView: layerFilterApplied ? layerView : "all",
+      imageSize: compact.size,
       viewport: {
         type: "visible_canvas_area",
         limits: [
