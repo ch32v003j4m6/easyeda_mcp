@@ -437,6 +437,52 @@ describe("pcbTrackViaMutations", () => {
       expect((res.readback.track as any).lineWidth).toBe(0.5);
     });
 
+    it("renames component pad nets passed as padNets and keeps them out of the track modify", async () => {
+      const api = createMockApi() as any;
+      let padNet = "BUZZER";
+      const pad = {
+        getState_PrimitiveId: () => "cmp-1-pad-27",
+        getState_PadNumber: () => "27",
+        getState_Net: () => padNet,
+        toAsync() {
+          return this;
+        },
+        setState_Net: vi.fn((net: string) => {
+          padNet = net;
+        }),
+        done: vi.fn(async () => undefined)
+      };
+      api.pcb_PrimitiveComponent = { getAllPinsByPrimitiveId: vi.fn(async () => [pad]) };
+
+      const res = await executePcbTrackViaMutation(() => api, {
+        entity: "track",
+        action: "modify",
+        trackId: "trk-1",
+        properties: { net: "Buzzer", padNets: [{ componentId: "cmp-1", padId: "cmp-1-pad-27", net: "Buzzer" }] }
+      });
+
+      expect(api.pcb_PrimitiveTrack.modify).toHaveBeenCalledWith("trk-1", { net: "Buzzer" });
+      expect(pad.setState_Net).toHaveBeenCalledWith("Buzzer");
+      expect((res.readback as any).padNets).toEqual([
+        expect.objectContaining({ padId: "cmp-1-pad-27", before: "BUZZER", after: "Buzzer", ok: true })
+      ]);
+    });
+
+    it("reports a pad that cannot be found instead of failing the track modify", async () => {
+      const api = createMockApi() as any;
+      api.pcb_PrimitiveComponent = { getAllPinsByPrimitiveId: vi.fn(async () => []) };
+
+      const res = await executePcbTrackViaMutation(() => api, {
+        entity: "track",
+        action: "modify",
+        trackId: "trk-1",
+        properties: { padNets: [{ componentId: "cmp-1", padNumber: "9", net: "X" }] }
+      });
+
+      expect(api.pcb_PrimitiveTrack.modify).not.toHaveBeenCalled();
+      expect((res.readback as any).padNets[0]).toMatchObject({ ok: false, error: "Pad not found." });
+    });
+
     it("executes track delete and verifies removal on readback", async () => {
       // api returning only mockTrack2 (mockTrack1 deleted)
       const api = createMockApi([mockTrack2]);

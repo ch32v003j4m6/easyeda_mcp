@@ -13,6 +13,118 @@ import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.
 import { extensionMutations } from "./mutationManager.js";
 import type { EasyEdaApi } from "../types.js";
 
+export interface PadNetChange {
+  padId?: string;
+  componentId?: string;
+  padNumber?: string;
+  net: string;
+}
+
+export interface PadNetChangeResult {
+  padId?: string;
+  componentId?: string;
+  padNumber?: string;
+  requestedNet: string;
+  before?: string;
+  after?: string;
+  method?: string;
+  ok: boolean;
+  error?: string;
+}
+
+function readPadState(pad: any, getter: string, field: string): string | undefined {
+  if (!pad) return undefined;
+  const value = typeof pad[getter] === "function" ? pad[getter]() : pad[field];
+  return value === undefined || value === null ? undefined : String(value);
+}
+
+async function findComponentPad(eda: EasyEdaApi, change: PadNetChange): Promise<any | undefined> {
+  const api = eda.pcb_PrimitiveComponent as any;
+  if (!change.componentId || !api?.getAllPinsByPrimitiveId) return undefined;
+  const pins = toArray(await optionalCall(() => api.getAllPinsByPrimitiveId(change.componentId)));
+  return pins.find((pin: any) => {
+    const id = readPadState(pin, "getState_PrimitiveId", "primitiveId");
+    const num = readPadState(pin, "getState_PadNumber", "padNumber");
+    return (
+      (change.padId !== undefined && id === change.padId) || (change.padId === undefined && num === change.padNumber)
+    );
+  });
+}
+
+/**
+ * Sets the net of pads, component pads included. EasyEDA Pro exposes no net rename, and the track/via
+ * tools only reach tracks and vias, so a pad keeps its old net name after the tracks are renamed.
+ */
+export async function applyPadNetChanges(eda: EasyEdaApi, changes: unknown[]): Promise<PadNetChangeResult[]> {
+  const results: PadNetChangeResult[] = [];
+  for (const raw of changes) {
+    if (!isRecord(raw) || typeof raw.net !== "string" || raw.net.length === 0) {
+      results.push({
+        requestedNet: "",
+        ok: false,
+        error: "padNets entry needs a non-empty 'net' and a padId or componentId+padNumber."
+      });
+      continue;
+    }
+    const change: PadNetChange = {
+      padId: stringOrUndefined(raw.padId),
+      componentId: stringOrUndefined(raw.componentId),
+      padNumber: stringOrUndefined(raw.padNumber),
+      net: raw.net
+    };
+    const result: PadNetChangeResult = { ...change, requestedNet: change.net, ok: false };
+    delete (result as any).net;
+    try {
+      let pad = await findComponentPad(eda, change);
+      if (!pad && change.padId && (eda.pcb_PrimitivePad as any)?.get) {
+        pad = await optionalCall(() => (eda.pcb_PrimitivePad as any).get(change.padId));
+      }
+      if (!pad) {
+        result.error = "Pad not found.";
+        results.push(result);
+        continue;
+      }
+      const padId = readPadState(pad, "getState_PrimitiveId", "primitiveId") ?? change.padId;
+      result.padId = padId;
+      result.before = readPadState(pad, "getState_Net", "net");
+
+      const attempts: Array<[string, () => Promise<unknown>]> = [
+        [
+          "pad.toAsync().setState_Net().done()",
+          async () => {
+            const asyncPad = typeof pad.toAsync === "function" ? pad.toAsync() : pad;
+            asyncPad.setState_Net(change.net);
+            await asyncPad.done();
+          }
+        ],
+        ["pcb_PrimitivePad.modify", async () => (eda.pcb_PrimitivePad as any).modify(padId, { net: change.net })]
+      ];
+      const errors: string[] = [];
+      for (const [method, run] of attempts) {
+        try {
+          await run();
+        } catch (error) {
+          errors.push(`${method}: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        const fresh = (await findComponentPad(eda, { ...change, padId })) ?? pad;
+        result.after = readPadState(fresh, "getState_Net", "net");
+        if (result.after === change.net) {
+          result.method = method;
+          result.ok = true;
+          break;
+        }
+        errors.push(`${method}: net is still '${result.after ?? ""}'`);
+      }
+      if (!result.ok) result.error = errors.join("; ");
+    } catch (error) {
+      result.error = error instanceof Error ? error.message : String(error);
+    }
+    results.push(result);
+  }
+  return results;
+}
+
 export interface NormalizedPcbTrack {
   primitiveId: string;
   net?: string;
@@ -64,6 +176,8 @@ export type PcbTrackViaOperation =
         startY?: number;
         endX?: number;
         endY?: number;
+        /** Pads (component pads included) whose net is set in the same mutation. */
+        padNets?: PadNetChange[];
       };
     }
   | {
@@ -647,12 +761,19 @@ export async function executePcbTrackViaMutation(
     }
 
     if (op.action === "modify") {
-      if (eda.pcb_PrimitiveTrack?.modify) {
-        await eda.pcb_PrimitiveTrack.modify(op.trackId, op.properties);
-      } else if (eda.pcb_PrimitiveLine?.modify) {
-        await eda.pcb_PrimitiveLine.modify(op.trackId, op.properties);
-      } else {
-        ensureApi("pcb_PrimitiveTrack", "modify", eda);
+      // 'padNets' is not a track property. It renames the net of component pads
+      // (no other tool can do that), so a net can be renamed on a routed board in one mutation.
+      const { padNets, ...trackProperties } = (op.properties ?? {}) as Record<string, any>;
+      const padNetResults = Array.isArray(padNets) ? await applyPadNetChanges(eda, padNets) : undefined;
+
+      if (Object.keys(trackProperties).length > 0) {
+        if (eda.pcb_PrimitiveTrack?.modify) {
+          await eda.pcb_PrimitiveTrack.modify(op.trackId, trackProperties);
+        } else if (eda.pcb_PrimitiveLine?.modify) {
+          await eda.pcb_PrimitiveLine.modify(op.trackId, trackProperties);
+        } else {
+          ensureApi("pcb_PrimitiveTrack", "modify", eda);
+        }
       }
 
       // Readback verification
@@ -668,7 +789,8 @@ export async function executePcbTrackViaMutation(
           action: "modifyTrack",
           primitiveId: op.trackId,
           before,
-          track: modifiedTrack
+          track: modifiedTrack,
+          ...(padNetResults ? { padNets: padNetResults } : {})
         }
       };
     }
