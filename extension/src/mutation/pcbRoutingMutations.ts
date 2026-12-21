@@ -1,6 +1,7 @@
 import { apiError, isRecord, optionalCall, toArray } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
+import { ROUTING_GUIDE } from "../../../src/routingGuide.js";
 import type { EasyEdaApi } from "../types.js";
 
 export type RoutingSummary = {
@@ -148,7 +149,7 @@ export async function preparePcbRoutingMutation(
   if (action === "autoroute") {
     const targetDesc =
       nets && nets.length > 0 ? `${nets.length} specified nets (${nets.join(", ")})` : "all unrouted nets";
-    const impact = `Executes native PCB auto-routing for ${targetDesc} (preserving existing routes: ${keepExistingRoutes}).`;
+    const impact = `Executes native PCB auto-routing for ${targetDesc} (preserving existing routes: ${keepExistingRoutes}). Confirm only if the user asked for the autorouter. ${ROUTING_GUIDE}`;
 
     const preview = {
       impact,

@@ -299,7 +299,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     {
       title: "Prepare PCB Auto-routing or Unrouting",
       description:
-        "Prepares native auto-routing or destructive unrouting of tracks/vias on the active PCB canvas with explicit nets scope, safety preview, and exact confirmation phrase. Does not modify the PCB until confirmed.",
+        "Prepares native auto-routing or destructive unrouting of tracks/vias on the active PCB canvas with explicit nets scope, safety preview, and exact confirmation phrase. Does not modify the PCB until confirmed. Use autoroute only when the user asks for the autorouter; otherwise plan the tracks yourself and write them with a boardEdit request to easyeda_prepare_pcb_external_import.",
       inputSchema: {
         action: z
           .enum(["autoroute", "unroute"])
@@ -864,7 +864,7 @@ export function registerPcbTools(server: McpServer, bridge: EditorClient): void 
     {
       title: "Prepare PCB external layout or routing import",
       description:
-        "Validates and stages external layout or routing files (Specctra SES, EasyEDA router JSON, EasyEDA layout JSON, DXF) with geometry validation, safety preview, and exact confirmation phrase. Does not modify the PCB until confirmed.",
+        'Validates and stages external layout or routing files (Specctra SES, EasyEDA router JSON, EasyEDA layout JSON, DXF) with geometry validation, safety preview, and exact confirmation phrase. Does not modify the PCB until confirmed. easyeda_layout_json content may also be {"boardRead":["lines","vias","components","pads","pinNets","ratlines","drc"]} (read only), {"boardEdit":{deleteLines,deleteVias,move:[{designator,x,y,rotation}],tracks:[{net,layer,width,points}],vias:[{net,x,y,hole,diameter}]}} (its preview has a planCheck, its result the DRC), {"boardUndo":true} to take the last boardEdit back, or, on a schematic page, {"netPortEdit":[{id,net}]}.',
       inputSchema: {
         format: z
           .enum(["specctra_ses", "easyeda_router_json", "easyeda_layout_json", "dxf"])

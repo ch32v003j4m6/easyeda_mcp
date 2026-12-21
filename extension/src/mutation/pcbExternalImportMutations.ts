@@ -2,6 +2,16 @@ import { apiError, isRecord, numeric, optionalCall, toArray } from "../helpers.j
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
 import { parseApiCallSequence, runApiCallSequence } from "./apiCallSequence.js";
+import {
+  executeBoardEdit,
+  executeBoardUndo,
+  executeNetPorts,
+  parseBoardRequest,
+  previewBoardEdit,
+  previewBoardUndo,
+  previewNetPorts,
+  readBoard
+} from "./boardEdit.js";
 import type { EasyEdaApi } from "../types.js";
 
 export type ExternalImportFormat = "specctra_ses" | "easyeda_router_json" | "easyeda_layout_json" | "dxf";
@@ -656,7 +666,54 @@ export async function preparePcbExternalImportMutation(
     assertDocumentTargetMatch(params.target, currentTarget);
   }
 
-  // {"apiCalls":[...]} sent as layout JSON is a list of EasyEDA API calls, not a layout.
+  // Local fork: whole-board read or edit, see boardEdit.ts.
+  const request = params.format === "easyeda_layout_json" ? parseBoardRequest(params.content ?? "") : undefined;
+  if (request) {
+    const needsSchematic =
+      request.kind === "netPorts" || (request.kind === "read" && request.parts.includes("netPorts"));
+    const wanted = needsSchematic ? "schematic" : "pcb";
+    if (currentTarget.documentType !== wanted) {
+      throw apiError("wrong_document", `This request needs an active ${wanted} document.`);
+    }
+    if (request.kind === "read") {
+      return { action: "board_read", target: currentTarget, ...(await readBoard(eda, request.parts)) };
+    }
+    const summary: Record<string, unknown> =
+      request.kind === "edit"
+        ? await previewBoardEdit(eda, request.edit)
+        : request.kind === "undo"
+          ? await previewBoardUndo(eda)
+          : await previewNetPorts(eda, request.changes);
+    const { planCheck, ...counts } = summary;
+    const verbs = { edit: "Edits the PCB: ", undo: "Undoes on the PCB: ", netPorts: "Renames schematic net ports: " };
+    const impact =
+      verbs[request.kind] +
+      JSON.stringify(counts) +
+      (isRecord(planCheck) && planCheck.ok !== true ? ". The plan check found problems, see planCheck." : "");
+    if (params.dryRunOnly) return { dryRun: true, valid: true, preview: summary, target: currentTarget };
+    const record = extensionMutations.prepare({
+      domain: "pcb",
+      action: "import_external",
+      target: currentTarget,
+      operation: { action: "import_external", boardRequest: request },
+      before: {},
+      requestedAfter: { summary: counts },
+      changedKeys: [request.kind === "netPorts" ? "netPorts" : "board"],
+      scope: `${wanted}: ${currentTarget.documentName ?? currentTarget.documentId ?? "active document"}`,
+      impact,
+      ttlMs: 5 * 60_000
+    });
+    return {
+      mutationId: record.mutationId,
+      confirmation: record.confirmation,
+      action: "import_external",
+      target: record.target,
+      preview: summary,
+      expiresAt: record.expiresAt
+    };
+  }
+
+  // Local fork: {"apiCalls":[...]} sent as layout JSON is a list of EasyEDA API calls, not a layout.
   const apiCalls = params.format === "easyeda_layout_json" ? parseApiCallSequence(params.content ?? "") : undefined;
   if (apiCalls) {
     const calls = apiCalls.map((step) => (step.on ? step.on + "." + step.call : step.call));
@@ -804,6 +861,16 @@ export async function executePcbExternalImportMutation(
   expectedBefore?: unknown
 ): Promise<{ executed: true; readback: Record<string, unknown> }> {
   const eda = api();
+  const request = op.boardRequest ?? op.operation?.boardRequest;
+  if (request) {
+    const readback =
+      request.kind === "edit"
+        ? await executeBoardEdit(eda, request.edit)
+        : request.kind === "undo"
+          ? await executeBoardUndo(eda)
+          : await executeNetPorts(eda, request.changes);
+    return { executed: true, readback };
+  }
   const apiCalls = op.apiCalls ?? op.operation?.apiCalls;
   if (Array.isArray(apiCalls)) {
     const results = await runApiCallSequence(eda, apiCalls);
