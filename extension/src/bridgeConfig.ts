@@ -3,6 +3,9 @@ export type ExtensionBridgeConfig = {
   port: number;
   openTimeoutMs: number;
   heartbeatIntervalMs: number;
+  /** How often the server is asked for a sign of life. */
+  pingIntervalMs?: number;
+  /** Delays before each new attempt; the last one repeats until the server answers. */
   reconnectDelayMs: number[];
 };
 
@@ -13,6 +16,7 @@ const defaultBridgeConfig: ExtensionBridgeConfig = {
   port: 8765,
   openTimeoutMs: 2_500,
   heartbeatIntervalMs: 15_000,
+  pingIntervalMs: 5_000,
   reconnectDelayMs: [0, 1_000, 2_500, 5_000]
 };
 

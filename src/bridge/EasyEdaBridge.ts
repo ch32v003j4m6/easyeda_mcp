@@ -521,7 +521,13 @@ export class EasyEdaBridge implements EditorClient {
 
     socket.on("message", (data) => {
       try {
-        this.handleMessage(parseClientMessage(data.toString()), false);
+        const message = parseClientMessage(data.toString());
+        if (message.kind === "event" && message.event === "ping") {
+          // The extension gets no close event; it reconnects when these answers stop.
+          this.sendTo(socket, { kind: "pong" });
+          return;
+        }
+        this.handleMessage(message, false);
       } catch (error) {
         this.logger.warn(`[easyeda-mcp] Ignored invalid bridge message: ${String(error)}`);
       }
@@ -572,6 +578,8 @@ export class EasyEdaBridge implements EditorClient {
       this.setStatus({
         ...this.status,
         ...message.status,
+        // A leftover copy of the extension can share the socket and send heartbeats; hello names the one that answers.
+        extensionVersion: this.status.extensionVersion ?? message.status.extensionVersion,
         connected: true,
         connectionState: compatibility.compatible ? "connected" : "blocked",
         compatibility,

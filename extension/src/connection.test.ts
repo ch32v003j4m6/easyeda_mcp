@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import { EasyEdaBridge } from "../../src/bridge/EasyEdaBridge.js";
 import { createBridgeConnection, WS_ID } from "./connection.js";
 
 describe("Extension BridgeConnection", () => {
@@ -74,6 +76,33 @@ describe("Extension BridgeConnection", () => {
     expect(hello.status.connected).toBe(true);
   });
 
+  it("closes a connection left by an older copy of the extension before registering", async () => {
+    const order: string[] = [];
+    const conn = createBridgeConnection({
+      api: () => ({
+        sys_WebSocket: {
+          register: () => order.push("register"),
+          send: vi.fn(),
+          close: (id: string) => {
+            order.push("close " + id);
+            throw new Error("no such connection");
+          }
+        }
+      }),
+      bridgeConfig: {
+        host: "127.0.0.1",
+        port: 8765,
+        openTimeoutMs: 2000,
+        heartbeatIntervalMs: 10000,
+        reconnectDelayMs: [0]
+      },
+      onMessage: async () => {},
+      getCapabilities: () => ({})
+    });
+    await conn.ensureConnected({ reason: "test", manual: false });
+    expect(order).toEqual(["close " + WS_ID, "register"]);
+  });
+
   it("handles open timeout and schedules reconnection", async () => {
     const mockApi = {
       sys_WebSocket: {
@@ -107,5 +136,144 @@ describe("Extension BridgeConnection", () => {
     // After failure with retry left:
     expect(conn.getState().phase).toBe("idle");
     expect(conn.getState().lastError?.code).toBe("bridge_open_timeout");
+  });
+
+  describe("automatic reconnection", () => {
+    const config = {
+      host: "127.0.0.1",
+      port: 8765,
+      openTimeoutMs: 1000,
+      heartbeatIntervalMs: 15000,
+      pingIntervalMs: 5000,
+      reconnectDelayMs: [0, 1000]
+    };
+
+    const setup = (storage: Map<string, unknown> = new Map()) => {
+      const sockets: Array<{ message: (data: string) => void; open: () => Promise<void> }> = [];
+      const pings: string[] = [];
+      const dialog = vi.fn();
+      const conn = createBridgeConnection({
+        api: () => ({
+          sys_WebSocket: {
+            register: (_id: string, _uri: string, onMessage: any, onOpen: any) =>
+              sockets.push({ message: (data) => void onMessage({ data }), open: () => onOpen() }),
+            send: (_id: string, data: string) => {
+              if (data.includes('"ping"')) pings.push(data);
+            },
+            close: vi.fn()
+          },
+          sys_Storage: {
+            getExtensionUserConfig: (key: string) => storage.get(key),
+            setExtensionUserConfig: async (key: string, value: unknown) => {
+              storage.set(key, value);
+              return true;
+            }
+          },
+          sys_Dialog: { showInformationMessage: dialog }
+        }),
+        bridgeConfig: config,
+        onMessage: async () => {},
+        getCapabilities: () => ({})
+      });
+      return { conn, sockets, pings, dialog };
+    };
+
+    it("keeps trying without a dialog while no server is running", async () => {
+      const { conn, sockets, dialog } = setup();
+      await conn.ensureConnected({ reason: "activation", manual: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sockets.length).toBeGreaterThan(20);
+      expect(dialog).not.toHaveBeenCalled();
+    });
+
+    it("stays connected while pings are answered and reconnects when the answers stop", async () => {
+      const { conn, sockets, pings } = setup();
+      await conn.ensureConnected({ reason: "activation", manual: false });
+      await sockets[0].open();
+      for (let index = 0; index < 10; index += 1) {
+        await vi.advanceTimersByTimeAsync(5000);
+        sockets[0].message('{"kind":"pong"}');
+      }
+      expect(pings.length).toBe(10);
+      expect(sockets.length).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(sockets.length).toBeGreaterThan(1);
+      await sockets.at(-1)?.open();
+      expect(conn.getState().phase).toBe("connected");
+    });
+
+    it("leaves a server alone that never answers pings", async () => {
+      const { conn, sockets } = setup();
+      await conn.ensureConnected({ reason: "activation", manual: false });
+      await sockets[0].open();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(sockets.length).toBe(1);
+      expect(conn.getState().phase).toBe("connected");
+    });
+
+    it("stops the old copy of the extension once a newer one has started", async () => {
+      const storage = new Map<string, unknown>();
+      const older = setup(storage);
+      const newer = setup(storage);
+      await older.conn.ensureConnected({ reason: "activation", manual: false });
+      await vi.advanceTimersByTimeAsync(100);
+      await newer.conn.ensureConnected({ reason: "activation", manual: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(older.sockets.length).toBe(1);
+      expect(newer.sockets.length).toBeGreaterThan(20);
+    });
+
+    it("comes back by itself after the real server restarts, although EasyEDA reports no close", async () => {
+      vi.useRealTimers();
+      const logger = { error: () => {}, warn: () => {} } as any;
+      const start = async (port: number) => {
+        const bridge = new EasyEdaBridge({ host: "127.0.0.1", port, logger } as any);
+        await bridge.start();
+        return bridge;
+      };
+      let bridge = await start(0);
+      const port = Number(new URL(bridge.endpoint).port);
+      let socket: WebSocket | undefined;
+      const conn = createBridgeConnection({
+        api: () => ({
+          sys_WebSocket: {
+            register: (_id: string, uri: string, onMessage: any, onOpen: any) => {
+              const opened = new WebSocket(uri);
+              socket = opened;
+              opened.on("error", () => undefined);
+              opened.on("open", () => void onOpen());
+              opened.on("message", (data) => void onMessage({ data: data.toString() }));
+            },
+            // Like EasyEDA: sending on a closed connection is silently dropped.
+            send: (_id: string, data: string) => {
+              if (socket?.readyState === WebSocket.OPEN) socket.send(data);
+            },
+            close: () => socket?.terminate()
+          },
+          sys_Dialog: { showInformationMessage: vi.fn() }
+        }),
+        bridgeConfig: { ...config, port, openTimeoutMs: 200, pingIntervalMs: 40, reconnectDelayMs: [0, 50] },
+        onMessage: async () => {},
+        getCapabilities: () => ({})
+      });
+      try {
+        await conn.ensureConnected({ reason: "activation", manual: false });
+        await vi.waitFor(() => expect(bridge.getStatus().connectionState).toBe("connected"), 5000);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await bridge.stop();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        bridge = await start(port);
+        await vi.waitFor(() => expect(bridge.getStatus().connectionState).toBe("connected"), 8000);
+        expect(bridge.getStatus().extensionVersion).toBeTruthy();
+      } finally {
+        await bridge.stop();
+        clearTimeout(conn.getState().reconnectTimer);
+        clearTimeout(conn.getState().openTimeoutTimer);
+        clearInterval(conn.getState().pingTimer);
+        clearInterval(conn.getState().heartbeatTimer);
+        socket?.terminate();
+      }
+    }, 20_000);
   });
 });
