@@ -1,5 +1,5 @@
 import type { DrcRules } from "../drcRules.js";
-import { apiError, ensureApi, optionalCall, pickString } from "../helpers.js";
+import { apiError, ensureApi, optionalCall, pickString, stringOrUndefined } from "../helpers.js";
 import { extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "../mutation/mutationManager.js";
 import { executeBoardOutlineMutation } from "../mutation/pcbOutlineMutations.js";
@@ -15,7 +15,12 @@ import {
 } from "../mutation/pcbRoutingMutations.js";
 import { executePcbTrackViaMutation } from "../mutation/pcbTrackViaMutations.js";
 import { executeSchematicComponentMutation } from "../mutation/schematicComponentMutations.js";
-import { executeSchematicPcbSyncMutation } from "../mutation/schematicPcbSyncMutations.js";
+import {
+  compareAfterImport,
+  compareSchematicPcb,
+  executeSchematicPcbSyncMutation,
+  importSchematicChanges
+} from "../mutation/schematicPcbSyncMutations.js";
 import { executeSchematicBusMutation, executeSchematicPortMutation } from "../mutation/schematicPortBusMutations.js";
 import { executeSchematicWireMutation } from "../mutation/schematicWireMutations.js";
 import type { EasyEdaApi, RpcHandler } from "../types.js";
@@ -143,11 +148,23 @@ export function createActionHandlers(
 
     if (action === "importChanges") {
       ensureApi("pcb_Document", "importChanges", eda);
-      await eda.pcb_Document.importChanges(params.uuid ?? documentUuid);
+      // Local fork: imports without EasyEDA's dialog. This call has no preview, so it never removes parts silently.
+      const pcbOnly = (await compareSchematicPcb(api)).components
+        .filter((c) => c.status === "pcb_only")
+        .map((c) => c.designator);
+      if (pcbOnly.length > 0) {
+        throw apiError(
+          "import_would_remove_parts",
+          `These parts exist only on the PCB and the import can remove them: ${pcbOnly.join(", ")}. Nothing was imported. Use easyeda_prepare_schematic_pcb_sync with action='syncToPcb', whose preview lists them before the confirmation.`
+        );
+      }
+      await importSchematicChanges(eda, stringOrUndefined(params.uuid));
+      const { verified, unplacedComponents } = await compareAfterImport(api);
       return {
         action,
-        imported: true,
-        documentUuid: params.uuid ?? documentUuid,
+        imported: verified,
+        unplacedComponents,
+        documentUuid,
         target: extractDocumentIdentity(documentInfo)
       };
     }

@@ -360,7 +360,7 @@ export function registerSchematicMutationTools(server: McpServer, bridge: Editor
     {
       title: "Prepare Schematic-PCB Synchronization",
       description:
-        "Prepares a synchronization or board creation mutation between Schematic and PCB in EasyEDA Pro ('syncToPcb', 'syncToSchematic', 'createPcbFromSchematic') with cross-domain discrepancy preview and exact confirmation phrase. Does not write until confirmed via easyeda_confirmed_action.",
+        "Prepares a synchronization or board creation mutation between Schematic and PCB in EasyEDA Pro ('syncToPcb', 'syncToSchematic', 'createPcbFromSchematic') with cross-domain discrepancy preview and exact confirmation phrase. syncToPcb applies every difference without EasyEDA's Import Changes dialog, including removal of parts that exist only on the PCB (the preview lists them); save the schematic first and check verified and unplacedComponents in the result. Does not write until confirmed via easyeda_confirmed_action.",
       inputSchema: {
         action: z
           .enum(["syncToPcb", "syncToSchematic", "createPcbFromSchematic"])

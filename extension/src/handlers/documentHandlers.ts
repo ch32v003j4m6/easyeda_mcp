@@ -351,6 +351,13 @@ export function createDocumentHandlers(api: () => EasyEdaApi): Record<string, Rp
       );
     }
 
+    // Reads and writes on a document that is still loading fail silently.
+    const readyId = targetDocId || existingTab?.tabId || targetTabId;
+    const ready =
+      activate && typeof eda.dmt_EditorControl?.waitForDocumentReady === "function"
+        ? await optionalCall(() => eda.dmt_EditorControl.waitForDocumentReady(readyId, 10_000))
+        : undefined;
+
     // Readback verification
     const currentDocInfo = await optionalCall(() => eda.dmt_SelectControl?.getCurrentDocumentInfo?.());
     const currentTarget = extractDocumentIdentity(currentDocInfo);
@@ -372,6 +379,7 @@ export function createDocumentHandlers(api: () => EasyEdaApi): Record<string, Rp
       currentTarget,
       focusChanged,
       readbackConfirmed,
+      ...(typeof ready === "boolean" ? { ready } : {}),
       viewport: {
         note: "Opening or activating a document alters editor input focus and displays the document canvas viewport."
       }

@@ -510,7 +510,109 @@ describe("schematicPcbSyncMutations", () => {
       expect(res.status).toBe("applied");
       expect(res.after.action).toBe("syncToPcb");
       expect(res.after.verified).toBe(true);
-      expect(mockApi.pcb_Document.importChanges).toHaveBeenCalled();
+      // force=true: without it EasyEDA only opens a dialog and reports success
+      expect(mockApi.pcb_Document.importChanges).toHaveBeenCalledWith(undefined, true);
+    });
+
+    const syncApi = (importChanges: () => Promise<unknown>, pcbParts: () => string[]): EasyEdaApi =>
+      ({
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: vi.fn(async () => ({ documentType: "pcb", uuid: "doc-pcb-1", title: "PCB" }))
+        },
+        dmt_Board: {
+          getCurrentBoardInfo: vi.fn(async () => ({
+            schematic: { uuid: "sch-parent", page: [] },
+            pcb: { uuid: "doc-pcb-1" }
+          }))
+        },
+        sch_PrimitiveComponent: {
+          getAll: vi.fn(async () => [{ primitiveId: "sch-r1", designator: "R1", footprint: "0603" }])
+        },
+        sch_Net: { getAllNetsName: vi.fn(async () => ["GND"]) },
+        pcb_PrimitiveComponent: {
+          getAll: vi.fn(async () =>
+            pcbParts().map((d) => ({ primitiveId: "pcb-" + d, designator: d, footprint: "0603" }))
+          )
+        },
+        pcb_Net: { getAllNetsName: vi.fn(async () => ["GND"]) },
+        pcb_Document: { importChanges: vi.fn(importChanges) }
+      }) as unknown as EasyEdaApi;
+
+    const confirmSync = async (api: EasyEdaApi) => {
+      const prep = await prepareSchematicPcbSyncMutation(() => api, { action: "syncToPcb" });
+      const run = createActionHandlers(() => api, {} as any, extensionMutations).confirmedAction({
+        action: "mutation",
+        params: { mutationId: prep.mutationId },
+        confirmation: prep.confirmation
+      }) as Promise<any>;
+      return { prep, run };
+    };
+
+    it("imports the linked schematic and warns about parts that exist only on the PCB", async () => {
+      let parts = ["X9"];
+      const api = syncApi(
+        async () => {
+          parts = ["R1"];
+          return true;
+        },
+        () => parts
+      );
+      const { prep, run } = await confirmSync(api);
+      expect((prep.preview as any).impact).toContain("REMOVED: X9");
+      const res = await run;
+      expect(api.pcb_Document.importChanges).toHaveBeenCalledWith("sch-parent", true);
+      expect(res.after.verified).toBe(true);
+      expect(res.after.unplacedComponents).toEqual([]);
+    });
+
+    it("does not report success when EasyEDA says true but the part is not on the PCB", async () => {
+      const { run } = await confirmSync(
+        syncApi(
+          async () => true,
+          () => []
+        )
+      );
+      const res = await run;
+      expect(res.after.verified).toBe(false);
+      expect(res.after.unplacedComponents).toEqual(["R1"]);
+    });
+
+    it("importChanges imports without the dialog too, unless a part would be removed", async () => {
+      let parts: string[] = [];
+      const api = syncApi(
+        async () => {
+          parts = ["R1"];
+          return true;
+        },
+        () => parts
+      );
+      const run = () =>
+        createActionHandlers(() => api, {} as any, extensionMutations).confirmedAction({
+          action: "importChanges",
+          confirmation: "I confirm importing schematic changes"
+        }) as Promise<any>;
+      const res = await run();
+      expect(api.pcb_Document.importChanges).toHaveBeenCalledWith("sch-parent", true);
+      expect(res.imported).toBe(true);
+
+      parts = ["R1", "X9"];
+      await expect(run()).rejects.toMatchObject({ message: expect.stringContaining("X9") });
+      expect(api.pcb_Document.importChanges).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports an import that EasyEDA refused", async () => {
+      const { run } = await confirmSync(
+        syncApi(
+          async () => false,
+          () => []
+        )
+      );
+      const outcome = await run.then(
+        (value) => JSON.stringify(value),
+        (error) => JSON.stringify(error) + String(error?.message)
+      );
+      expect(outcome).toContain("refused the import");
+      expect(outcome).not.toContain('"applied"');
     });
 
     it("prepares and executes createPcbFromSchematic mutation", async () => {
