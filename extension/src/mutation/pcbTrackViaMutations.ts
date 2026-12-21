@@ -11,6 +11,7 @@ import {
 } from "../helpers.js";
 import { assertDocumentTargetMatch, extractDocumentIdentity } from "../identity.js";
 import { extensionMutations } from "./mutationManager.js";
+import { readPadShape, samePadShape } from "./padShape.js";
 import type { EasyEdaApi } from "../types.js";
 
 export interface PadNetChange {
@@ -87,17 +88,29 @@ export async function applyPadNetChanges(eda: EasyEdaApi, changes: unknown[]): P
       const padId = readPadState(pad, "getState_PrimitiveId", "primitiveId") ?? change.padId;
       result.padId = padId;
       result.before = readPadState(pad, "getState_Net", "net");
+      // Both ways below write the whole pad back, so a width that EasyEDA reported in mm would be stored as mil.
+      const { shape, corrected } = readPadShape(pad);
 
       const attempts: Array<[string, () => Promise<unknown>]> = [
         [
           "pad.toAsync().setState_Net().done()",
           async () => {
             const asyncPad = typeof pad.toAsync === "function" ? pad.toAsync() : pad;
+            if (corrected) {
+              if (typeof asyncPad.setState_Pad !== "function") {
+                throw new Error("the pad width is reported in mm and cannot be corrected");
+              }
+              asyncPad.setState_Pad(shape);
+            }
             asyncPad.setState_Net(change.net);
             await asyncPad.done();
           }
         ],
-        ["pcb_PrimitivePad.modify", async () => (eda.pcb_PrimitivePad as any).modify(padId, { net: change.net })]
+        [
+          "pcb_PrimitivePad.modify",
+          async () =>
+            (eda.pcb_PrimitivePad as any).modify(padId, { net: change.net, ...(corrected ? { pad: shape } : {}) })
+        ]
       ];
       const errors: string[] = [];
       for (const [method, run] of attempts) {
@@ -111,7 +124,14 @@ export async function applyPadNetChanges(eda: EasyEdaApi, changes: unknown[]): P
         result.after = readPadState(fresh, "getState_Net", "net");
         if (result.after === change.net) {
           result.method = method;
-          result.ok = true;
+          const shapeAfter = readPadShape(fresh).shape;
+          result.ok = samePadShape(shape, shapeAfter);
+          if (!result.ok) {
+            errors.push(
+              `${method}: the pad shape changed from ${JSON.stringify(shape)} to ${JSON.stringify(shapeAfter)}; ` +
+                "close the PCB without saving and reopen it"
+            );
+          }
           break;
         }
         errors.push(`${method}: net is still '${result.after ?? ""}'`);

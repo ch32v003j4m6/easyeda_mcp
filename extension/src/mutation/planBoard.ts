@@ -1,6 +1,7 @@
 import { isRecord, optionalCall, toArray } from "../helpers.js";
 import type { EasyEdaApi } from "../types.js";
 import type { LineItem, ViaItem } from "./boardEdit.js";
+import { readPadShape } from "./padShape.js";
 import { parsePolygon, type AreaItem, type PadItem, type PlanBoard, type Point } from "./planCheck.js";
 
 /** Local fork: reads the parts of a live board that a plan is checked against. */
@@ -35,7 +36,7 @@ async function all(api: any): Promise<unknown[]> {
 export async function readPads(eda: EasyEdaApi, components: ComponentItem[]): Promise<PadItem[]> {
   const pads = new Map<string, PadItem>();
   const add = (raw: unknown, part?: ComponentItem) => {
-    const shape = prop(raw, "getState_Pad", "pad");
+    const { shape } = readPadShape(raw);
     const id = idOf(raw);
     if (pads.has(id)) return;
     pads.set(id, {
@@ -46,7 +47,7 @@ export async function readPads(eda: EasyEdaApi, components: ComponentItem[]): Pr
       x: Number(prop(raw, "getState_X", "x")),
       y: Number(prop(raw, "getState_Y", "y")),
       rotation: Number(prop(raw, "getState_Rotation", "rotation") ?? 0),
-      shape: Array.isArray(shape) ? shape : []
+      shape: shape ?? []
     });
   };
   const api = eda.pcb_PrimitiveComponent;

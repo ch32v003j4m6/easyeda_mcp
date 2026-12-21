@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { extensionMutations } from "./mutationManager.js";
 import {
+  applyPadNetChanges,
   executePcbTrackViaMutation,
   fetchPcbTracks,
   fetchPcbVias,
@@ -466,6 +467,56 @@ describe("pcbTrackViaMutations", () => {
       expect((res.readback as any).padNets).toEqual([
         expect.objectContaining({ padId: "cmp-1-pad-27", before: "BUZZER", after: "Buzzer", ok: true })
       ]);
+    });
+
+    /** Behaves like EasyEDA 4.1: the width of an oval through-hole pad is read in mm and written in mil. */
+    function ovalPad(options: { ignoreShape?: boolean } = {}) {
+      let net = "";
+      let stored = 47.244;
+      const make = (): any => {
+        const state = { net, pad: ["OVAL", Math.round((stored / 39.37) * 100) / 100, 70.9] as unknown[] };
+        return {
+          getState_PrimitiveId: () => "cmp-1e64",
+          getState_PadNumber: () => "GND",
+          getState_Net: () => state.net,
+          getState_Pad: () => state.pad,
+          getState_Hole: () => ["SLOT", 31.496, 55.118],
+          toAsync() {
+            return this;
+          },
+          setState_Net: (value: string) => (state.net = value),
+          setState_Pad: (value: unknown[]) => {
+            if (!options.ignoreShape) state.pad = value;
+          },
+          done: async () => {
+            net = state.net;
+            stored = state.pad[1] as number;
+          }
+        };
+      };
+      return { make, stored: () => stored };
+    }
+
+    it("keeps the size of an oval through-hole pad when its net is set", async () => {
+      const pad = ovalPad();
+      const api = createMockApi() as any;
+      api.pcb_PrimitiveComponent = { getAllPinsByPrimitiveId: vi.fn(async () => [pad.make()]) };
+
+      const [result] = await applyPadNetChanges(api, [{ componentId: "cmp-1", padId: "cmp-1e64", net: "GND" }]);
+
+      expect(result).toMatchObject({ ok: true, before: "", after: "GND" });
+      expect(pad.stored()).toBeCloseTo(47.244, 2);
+    });
+
+    it("reports a pad whose shape changed together with its net", async () => {
+      const pad = ovalPad({ ignoreShape: true });
+      const api = createMockApi() as any;
+      api.pcb_PrimitiveComponent = { getAllPinsByPrimitiveId: vi.fn(async () => [pad.make()]) };
+
+      const [result] = await applyPadNetChanges(api, [{ componentId: "cmp-1", padId: "cmp-1e64", net: "GND" }]);
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("pad shape changed");
     });
 
     it("reports a pad that cannot be found instead of failing the track modify", async () => {
