@@ -9,7 +9,8 @@ import {
   exportDxf as exportDxfEnhancement,
   exportImage as exportImageEnhancement,
   exportProjectArchive as exportProjectArchiveEnhancement,
-  validateExportContent
+  validateExportContent,
+  validateExportDestination
 } from "../reporting/exportEnhancements.js";
 import type { EasyEdaApi, RpcHandler } from "../types.js";
 
@@ -57,6 +58,71 @@ export async function pickManufactureApi(
   return eda.sch_ManufactureData;
 }
 
+/** Joins a directory and a file name with the separator the directory already uses. */
+function joinPath(directory: string, name: string): string {
+  const separator = directory.includes("\\") && !directory.includes("/") ? "\\" : "/";
+  return `${directory.replace(/[\\/]+$/, "")}${separator}${name}`;
+}
+
+/** Picks a name that is not taken yet, so an export never replaces an existing file. */
+async function freePath(fs: any, directory: string, fileName: string): Promise<string> {
+  const dot = fileName.lastIndexOf(".");
+  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+  const ext = dot > 0 ? fileName.slice(dot) : "";
+  for (let index = 1; index <= 200; index += 1) {
+    const candidate = joinPath(directory, index === 1 ? fileName : `${stem}-${index}${ext}`);
+    if (!(await fs.existsPathInFileSystem(candidate))) {
+      return candidate;
+    }
+  }
+  throw new Error(`No free file name for ${fileName} in ${directory}.`);
+}
+
+/**
+ * Writes the file straight to disk, without the editor's save dialog. The target is `destinationPath`,
+ * or the "exports" folder in the EasyEDA documents folder. Returns undefined with the reasons when the
+ * client cannot write (browser, no external interaction permission, folder refused).
+ */
+async function writeWithoutDialog(
+  eda: EasyEdaApi,
+  file: unknown,
+  fileName: string,
+  destinationPath: string | undefined
+): Promise<{ path?: string; problems: string[] }> {
+  const fs = eda.sys_FileSystem;
+  const problems: string[] = [];
+  if (!fs?.saveFileToFileSystem || !fs.existsPathInFileSystem) {
+    return { problems: ["This EasyEDA Pro version has no direct file writing."] };
+  }
+  const directories: string[] = [];
+  if (destinationPath) {
+    directories.push(destinationPath.trim());
+  }
+  try {
+    const edaPath = await fs.getEdaPath?.();
+    if (edaPath) {
+      directories.push(joinPath(String(edaPath), "exports"));
+    }
+  } catch (error) {
+    problems.push(`getEdaPath: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  for (const directory of directories) {
+    try {
+      if (!(await fs.existsPathInFileSystem(directory))) {
+        await fs.createDirectoryInFileSystem?.(directory);
+      }
+      const path = await freePath(fs, directory, fileName);
+      if ((await fs.saveFileToFileSystem(path, file)) && (await fs.existsPathInFileSystem(path))) {
+        return { path, problems };
+      }
+      problems.push(`${directory}: EasyEDA refused the write.`);
+    } catch (error) {
+      problems.push(`${directory}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { problems };
+}
+
 export async function saveApiFile(
   api: () => EasyEdaApi,
   file: unknown,
@@ -81,15 +147,38 @@ export async function saveApiFile(
     };
   }
 
-  ensureApi("sys_FileSystem", "saveFile", eda);
   const rawName = (normalizedFile as File).name || fallbackFileName;
   const hasExtension = /\.[^./\\]+$/.test(rawName);
   const fileName = !hasExtension && ext ? `${rawName}.${ext}` : rawName;
   const validation = validateExportContent(format, normalizedFile, fileName, destinationPath);
+  if (destinationPath !== undefined) {
+    const destination = validateExportDestination(fileName, destinationPath);
+    if (!destination.valid || !/^(?:[\\/]|[A-Za-z]:[\\/])/.test(destinationPath.trim())) {
+      throw apiError("invalid_destination", destination.error ?? "destinationPath must be an absolute folder path.");
+    }
+  }
+
+  const written = await writeWithoutDialog(eda, normalizedFile, fileName, destinationPath);
+  if (written.path) {
+    return {
+      saved: true,
+      savedVia: "direct",
+      fileName: written.path.split(/[\\/]/).pop(),
+      path: written.path,
+      ...(written.problems.length > 0 ? { warnings: written.problems } : {}),
+      betaApi,
+      validation: sanitize(validation)
+    };
+  }
+
+  // Last resort: the editor's save dialog, where the user picks the folder.
+  ensureApi("sys_FileSystem", "saveFile", eda);
   const saveResult = await eda.sys_FileSystem.saveFile(normalizedFile, fileName);
   return {
     saved: true,
+    savedVia: "dialog",
     fileName,
+    warnings: written.problems,
     saveResult: sanitize(saveResult),
     betaApi,
     validation: sanitize(validation)

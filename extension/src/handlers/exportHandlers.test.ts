@@ -94,6 +94,75 @@ describe("exportHandlers", () => {
     });
   });
 
+  describe("saving without a dialog", () => {
+    const setup = (fsOverrides: Record<string, unknown> = {}, existing: string[] = []) => {
+      const files = new Set(existing);
+      const saveFile = vi.fn(async () => undefined);
+      const saveFileToFileSystem = vi.fn(async (path: string) => {
+        files.add(path);
+        return true;
+      });
+      const createDirectoryInFileSystem = vi.fn(async (path: string) => {
+        files.add(path);
+        return true;
+      });
+      const handlers = createExportHandlers(
+        () =>
+          ({
+            pcb_ManufactureData: { getGerberFile: vi.fn(async () => new Uint8Array([0x50, 0x4b, 3, 4])) },
+            sys_FileSystem: {
+              saveFile,
+              saveFileToFileSystem,
+              createDirectoryInFileSystem,
+              existsPathInFileSystem: vi.fn(async (path: string) => files.has(path)),
+              getEdaPath: vi.fn(async () => "/docs/EasyEDA-Pro"),
+              ...fsOverrides
+            }
+          }) as any
+      );
+      return { handlers, saveFile, saveFileToFileSystem, createDirectoryInFileSystem };
+    };
+
+    it("writes to destinationPath and never opens the dialog", async () => {
+      const { handlers, saveFile, createDirectoryInFileSystem } = setup();
+      const res = (await handlers.exportGerber({ fileName: "g", destinationPath: "/out/" })) as any;
+      expect(res).toMatchObject({ saved: true, savedVia: "direct", path: "/out/g.zip" });
+      expect(createDirectoryInFileSystem).toHaveBeenCalled();
+      expect(saveFile).not.toHaveBeenCalled();
+    });
+
+    it("defaults to the exports folder and keeps an existing file", async () => {
+      const { handlers } = setup({}, ["/docs/EasyEDA-Pro/exports", "/docs/EasyEDA-Pro/exports/g.zip"]);
+      const res = (await handlers.exportGerber({ fileName: "g" })) as any;
+      expect(res.path).toBe("/docs/EasyEDA-Pro/exports/g-2.zip");
+    });
+
+    it("uses the exports folder when destinationPath is refused, and says why", async () => {
+      const { handlers, saveFile } = setup({
+        createDirectoryInFileSystem: vi.fn(async (path: string) => {
+          if (path.startsWith("/out")) throw new Error("not allowed");
+          return true;
+        })
+      });
+      const res = (await handlers.exportGerber({ fileName: "g", destinationPath: "/out" })) as any;
+      expect(res).toMatchObject({ savedVia: "direct", path: "/docs/EasyEDA-Pro/exports/g.zip" });
+      expect(res.warnings.join(" ")).toContain("not allowed");
+      expect(saveFile).not.toHaveBeenCalled();
+    });
+
+    it("opens the dialog only when no folder can be written", async () => {
+      const { handlers, saveFile } = setup({ saveFileToFileSystem: vi.fn(async () => false) });
+      const res = (await handlers.exportGerber({ fileName: "g" })) as any;
+      expect(res.savedVia).toBe("dialog");
+      expect(saveFile).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects a relative destination", async () => {
+      const { handlers } = setup();
+      await expect(handlers.exportGerber({ fileName: "g", destinationPath: "out" })).rejects.toThrow(/absolute/);
+    });
+  });
+
   describe("searchLibrary", () => {
     it("unwraps footprint/package object metadata to a clean string name", async () => {
       const handlers = createExportHandlers(
